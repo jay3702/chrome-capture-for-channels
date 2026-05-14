@@ -22,7 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxtst6 ca-certificates fonts-liberation libappindicator1 libnss3 lsb-release \
     xdg-utils x11vnc x11-xkb-utils xfonts-100dpi xfonts-75dpi xfonts-scalable \
     x11-apps xvfb xserver-xorg-core x11-xserver-utils xauth gnupg \
-    wget libva2 libva-drm2 libva-x11-2 intel-media-va-driver-non-free vainfo \
+    wget libva2 libva-drm2 libva-x11-2 nvidia-vaapi-driver vainfo \
     procps
 
 # Add Google Chrome (stable)
@@ -35,7 +35,7 @@ RUN wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub | apt-key
 # Environment setup
 ENV DISPLAY=:99
 ENV CHROME_BIN=/usr/bin/google-chrome
-ENV LIBVA_DRIVER_NAME=iHD
+ENV LIBVA_DRIVER_NAME=nvidia
 ENV DOCKER=true
 
 # Create app directory and copy files

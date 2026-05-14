@@ -97,7 +97,7 @@ const encodingParams = {
   audioBitsPerSecond: argv.audioBitrate,
   minFrameRate: argv.frameRate,
   maxFrameRate: 60,
-  mimeType: 'video/webm;codecs=H264',
+  mimeType: 'video/webm;codecs=VP8',
 }
 
 const viewport = {
