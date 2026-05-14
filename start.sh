@@ -27,4 +27,11 @@ sleep 1
 grep "The VNC desktop is:" x11vnc.log
 echo "The VNC port is:         $HOST_VNC_PORT"
 sleep 1
+
+# Start PulseAudio with a virtual null sink so ffmpeg can capture Chrome's audio output
+pulseaudio --start -D --exit-idle-time=-1 2>/dev/null || true
+pactl load-module module-null-sink sink_name=virt_out sink_properties=device.description=ChromeAudio 2>/dev/null || true
+export PULSE_SINK=virt_out
+sleep 1
+
 bun main.js -v $VIDEO_BITRATE -a $AUDIO_BITRATE -f $FRAMERATE -p $CC4C_PORT -w $VIDEO_WIDTH -h $VIDEO_HEIGHT

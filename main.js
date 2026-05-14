@@ -97,7 +97,7 @@ const encodingParams = {
   audioBitsPerSecond: argv.audioBitrate,
   minFrameRate: argv.frameRate,
   maxFrameRate: 60,
-  mimeType: 'video/webm;codecs=VP8',
+  mimeType: 'video/webm;codecs=H264',
 }
 
 const viewport = {
@@ -388,62 +388,60 @@ async function main() {
       return
     }
 
-    try {
-      const stream = await getStream(page, {
-        video: true,
-        audio: true,
-        videoBitsPerSecond: encodingParams.videoBitsPerSecond,
-        audioBitsPerSecond: encodingParams.audioBitsPerSecond,
-        mimeType: encodingParams.mimeType,
-        videoConstraints: {
-          mandatory: {
-            minWidth: viewport.width,
-            minHeight: viewport.height,
-            maxWidth: viewport.width,
-            maxHeight: viewport.height,
-            minFrameRate: encodingParams.minFrameRate,
-            maxFrameRate: encodingParams.maxFrameRate,
-          },
-        },
-      })
+    // Spawn ffmpeg to capture the Xvfb display + PulseAudio virtual sink and
+    // encode directly with NVENC, serving MPEG-TS. This bypasses Chrome's
+    // software H264 encoder (which is capped at ~573 kbps) entirely.
+    const ffmpegArgs = [
+      '-f', 'x11grab',
+      '-video_size', `${argv.width}x${argv.height}`,
+      '-framerate', String(argv.frameRate),
+      '-i', process.env.DISPLAY || ':99',
+      '-f', 'pulse', '-i', 'virt_out.monitor',
+      '-c:v', 'h264_nvenc',
+      '-b:v', String(argv.videoBitrate),
+      '-maxrate', String(Math.round(argv.videoBitrate * 1.1)),
+      '-bufsize', String(argv.videoBitrate * 2),
+      '-preset', 'p4',
+      '-tune', 'hq',
+      '-g', '60',
+      '-c:a', 'aac', '-b:a', String(argv.audioBitrate),
+      '-f', 'mpegts', 'pipe:1',
+    ]
 
-      // Handle stream events
-      stream.on('error', err => {
-        console.log('Stream error:', err)
-      })
+    const ffmpegProc = child_process.spawn('ffmpeg', ffmpegArgs, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
 
-      stream.on('end', () => {
-        console.log('Stream ended naturally')
-      })
+    ffmpegProc.on('error', err => {
+      console.log('ffmpeg process error:', err)
+    })
 
-      console.log('streaming', u)
-      stream.pipe(res)
+    ffmpegProc.stderr.on('data', data => {
+      process.stderr.write(data)
+    })
 
-      // Handle response events - close event is expected
-      req.on('close', async err => {
-        console.log('received close event on request')
-        stream.destroy()
-        await page.close()
-        console.log('finished', u)
-      })
+    console.log('streaming', u)
+    res.setHeader('Content-Type', 'video/mp2t')
+    ffmpegProc.stdout.pipe(res)
 
-      res.on('error', async err => {
-        console.log('error on response:', err)
-        stream.destroy()
-        await page.close()
-      })
-
-      res.on('finish', async err => {
-        console.log('Response finished')
-        stream.destroy()
-        await page.close()
-      })
-    } catch (e) {
-      console.log('failed to start stream', u, e)
-      res.status(500).send(`failed to start stream: ${e}`)
+    req.on('close', async err => {
+      console.log('received close event on request')
+      ffmpegProc.kill()
       await page.close()
-      return
-    }
+      console.log('finished', u)
+    })
+
+    res.on('error', async err => {
+      console.log('error on response:', err)
+      ffmpegProc.kill()
+      await page.close()
+    })
+
+    res.on('finish', async err => {
+      console.log('Response finished')
+      ffmpegProc.kill()
+      await page.close()
+    })
 
     try {
       // go to the page

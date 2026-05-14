@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     xdg-utils x11vnc x11-xkb-utils xfonts-100dpi xfonts-75dpi xfonts-scalable \
     x11-apps xvfb xserver-xorg-core x11-xserver-utils xauth gnupg \
     wget libva2 libva-drm2 libva-x11-2 nvidia-vaapi-driver vainfo \
-    procps
+    ffmpeg pulseaudio procps
 
 # Add Google Chrome (stable)
 RUN wget -q -O - https://dl-ssl.google.com/linux/linux_signing_key.pub | apt-key add - && \
