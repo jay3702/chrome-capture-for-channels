@@ -393,19 +393,24 @@ async function main() {
     // software H264 encoder (which is capped at ~573 kbps) entirely.
     const ffmpegArgs = [
       '-f', 'x11grab',
+      '-thread_queue_size', '512',
       '-video_size', `${argv.width}x${argv.height}`,
       '-framerate', String(argv.frameRate),
       '-i', process.env.DISPLAY || ':99',
-      '-f', 'pulse', '-i', 'virt_out.monitor',
+      '-f', 'pulse',
+      '-thread_queue_size', '512',
+      '-i', 'virt_out.monitor',
       '-c:v', 'h264_nvenc',
+      '-rc', 'cbr',
       '-b:v', String(argv.videoBitrate),
-      '-maxrate', String(Math.round(argv.videoBitrate * 1.1)),
-      '-bufsize', String(argv.videoBitrate * 2),
+      '-maxrate', String(argv.videoBitrate),
+      '-bufsize', String(Math.round(argv.videoBitrate / 2)),
       '-preset', 'p4',
       '-tune', 'hq',
+      '-bf', '0',
       '-g', '60',
       '-c:a', 'aac', '-b:a', String(argv.audioBitrate),
-      '-f', 'mpegts', 'pipe:1',
+      '-f', 'matroska', 'pipe:1',
     ]
 
     const ffmpegProc = child_process.spawn('ffmpeg', ffmpegArgs, {
@@ -421,7 +426,7 @@ async function main() {
     })
 
     console.log('streaming', u)
-    res.setHeader('Content-Type', 'video/mp2t')
+    res.setHeader('Content-Type', 'video/x-matroska')
     ffmpegProc.stdout.pipe(res)
 
     req.on('close', async err => {

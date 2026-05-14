@@ -29,9 +29,16 @@ echo "The VNC port is:         $HOST_VNC_PORT"
 sleep 1
 
 # Start PulseAudio with a virtual null sink so ffmpeg can capture Chrome's audio output
-pulseaudio --start -D --exit-idle-time=-1 2>/dev/null || true
-pactl load-module module-null-sink sink_name=virt_out sink_properties=device.description=ChromeAudio 2>/dev/null || true
-export PULSE_SINK=virt_out
+# Kill any stale daemon (from a previous container lifecycle) before starting fresh
+pulseaudio -k 2>/dev/null || true
+sleep 0.5
+# Remove stale runtime files that prevent PulseAudio from starting after an abrupt container kill
+# (docker restart keeps the container's writable layer, so PulseAudio sockets/PID files persist)
+rm -rf /run/user/0/pulse /run/pulse /tmp/pulse-* 2>/dev/null || true
+pulseaudio -D --exit-idle-time=-1
 sleep 1
+pactl load-module module-null-sink sink_name=virt_out sink_properties=device.description=ChromeAudio
+export PULSE_SINK=virt_out
+sleep 0.5
 
 bun main.js -v $VIDEO_BITRATE -a $AUDIO_BITRATE -f $FRAMERATE -p $CC4C_PORT -w $VIDEO_WIDTH -h $VIDEO_HEIGHT
