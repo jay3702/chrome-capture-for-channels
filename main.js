@@ -143,6 +143,7 @@ const getCurrentBrowser = async () => {
           '--autoplay-policy=no-user-gesture-required',
           '--disable-blink-features=AutomationControlled', // mitigates bot detection
           '--hide-scrollbars', // Hide scrollbars on captured pages
+          '--kiosk', // Remove all browser UI (tabs, address bar, menu) so content fills the full Xvfb display
           '--window-size=' + viewport.width + ',' + viewport.height, // Set viewport resolution
           '--disable-notifications', // Mimic real user behavior
           '--disable-background-networking',
