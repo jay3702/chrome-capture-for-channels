@@ -411,13 +411,6 @@ async function main() {
       '-rc-lookahead', '0',
       '-bf', '0',
       '-g', '60',
-      // Trim the first 2 seconds of audio to compensate for NVENC hardware
-      // init time. During NVENC startup, x11grab produces ~3 frames then
-      // stalls for ~2s while NVENC initializes; audio runs continuously
-      // through this gap, creating a ~2s audio lead. atrim discards audio
-      // with PTS < 2.0s (keeping original timestamps) so audio and video
-      // both begin at t≈2.0s in the output stream.
-      '-af', 'atrim=start=2.0',
       '-c:a', 'aac', '-b:a', String(argv.audioBitrate),
       '-f', 'matroska', 'pipe:1',
     ]

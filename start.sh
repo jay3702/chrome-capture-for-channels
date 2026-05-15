@@ -41,4 +41,16 @@ pactl load-module module-null-sink sink_name=virt_out sink_properties=device.des
 export PULSE_SINK=virt_out
 sleep 0.5
 
+# Warm up NVENC encoder before accepting stream requests.
+# Without this, the first NVENC init takes ~2s (cold GPU context); subsequent
+# inits after the process exits are faster (~0.2s, warm driver). The variable
+# warmup caused A/V sync drift when streams were restarted: the fixed atrim
+# that worked for a 2s cold start overcorrected for a 0.2s warm start, making
+# video lead audio by ~1.8s. Keeping a permanent 1fps keepalive ensures every
+# stream sees a consistently warm NVENC with <0.1s startup, eliminating the gap.
+ffmpeg -loglevel quiet \
+  -f x11grab -framerate 1 -video_size "${VIDEO_WIDTH:-1920}x${VIDEO_HEIGHT:-1080}" -i :99 \
+  -c:v h264_nvenc -preset p1 -b:v 50k -f null - &
+sleep 2
+
 bun main.js -v $VIDEO_BITRATE -a $AUDIO_BITRATE -f $FRAMERATE -p $CC4C_PORT -w $VIDEO_WIDTH -h $VIDEO_HEIGHT
