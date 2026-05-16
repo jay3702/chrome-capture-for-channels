@@ -109,7 +109,8 @@ function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-var currentBrowser, dataDir, lastPage
+var currentBrowser, dataDir
+var activeStream = null  // { page, ffmpegProc, url } — the one currently-active stream
 const getCurrentBrowser = async () => {
   if (!currentBrowser || !currentBrowser.isConnected()) {
     currentBrowser = await launch(
@@ -379,6 +380,18 @@ async function main() {
       return newPage
     }
 
+    // Tear down any previous active stream before starting a new one.
+    // CC4C only supports one active stream at a time — proactively closing
+    // the old Chrome page stops its audio from bleeding into PulseAudio
+    // and ensures x11grab captures the correct tab from the start.
+    if (activeStream) {
+      const prev = activeStream
+      activeStream = null
+      if (prev.ffmpegProc) prev.ffmpegProc.kill('SIGKILL')
+      await prev.page.close().catch(() => {})
+      console.log('closed previous stream for', prev.url)
+    }
+
     var browser, page
     try {
       browser = await getCurrentBrowser()
@@ -389,70 +402,29 @@ async function main() {
       return
     }
 
-    // Spawn ffmpeg to capture the Xvfb display + PulseAudio virtual sink and
-    // encode directly with NVENC, serving MPEG-TS. This bypasses Chrome's
-    // software H264 encoder (which is capped at ~573 kbps) entirely.
-    const ffmpegArgs = [
-      '-f', 'x11grab',
-      '-thread_queue_size', '512',
-      '-video_size', `${argv.width}x${argv.height}`,
-      '-framerate', String(argv.frameRate),
-      '-i', process.env.DISPLAY || ':99',
-      '-f', 'pulse',
-      '-thread_queue_size', '512',
-      '-i', 'virt_out.monitor',
-      '-c:v', 'h264_nvenc',
-      '-rc', 'cbr',
-      '-b:v', String(argv.videoBitrate),
-      '-maxrate', String(argv.videoBitrate),
-      '-bufsize', String(Math.round(argv.videoBitrate / 2)),
-      '-preset', 'p4',
-      '-tune', 'll',
-      '-rc-lookahead', '0',
-      '-bf', '0',
-      '-g', '60',
-      '-c:a', 'aac', '-b:a', String(argv.audioBitrate),
-      '-f', 'matroska', 'pipe:1',
-    ]
-
-    const ffmpegProc = child_process.spawn('ffmpeg', ffmpegArgs, {
-      stdio: ['ignore', 'pipe', 'pipe'],
-    })
-
-    ffmpegProc.on('error', err => {
-      console.log('ffmpeg process error:', err)
-    })
-
-    ffmpegProc.stderr.on('data', data => {
-      process.stderr.write(data)
-    })
-
-    console.log('streaming', u)
-    res.setHeader('Content-Type', 'video/x-matroska')
-    ffmpegProc.stdout.pipe(res)
-
-    req.on('close', async err => {
-      console.log('received close event on request')
-      ffmpegProc.kill()
-      await page.close()
+    // Track client disconnect before ffmpeg starts. If the request closes while
+    // Chrome is still loading, abort cleanly without spawning ffmpeg.
+    let ffmpegProc = null
+    let requestAborted = false
+    activeStream = { page, ffmpegProc: null, url: u }
+    function cleanup(reason) {
+      if (requestAborted) return
+      requestAborted = true
+      console.log('stream cleanup:', reason, u)
+      if (activeStream && activeStream.page === page) activeStream = null
+      if (ffmpegProc) ffmpegProc.kill('SIGKILL')
+      page.close().catch(() => {})
       console.log('finished', u)
-    })
-
-    res.on('error', async err => {
-      console.log('error on response:', err)
-      ffmpegProc.kill()
-      await page.close()
-    })
-
-    res.on('finish', async err => {
-      console.log('Response finished')
-      ffmpegProc.kill()
-      await page.close()
-    })
+    }
+    req.on('close', () => cleanup('req close'))
+    req.socket?.on('close', () => cleanup('socket close'))
 
     try {
-      // go to the page
+      // Navigate Chrome to the URL first, so both x11grab and PulseAudio start
+      // together once Chrome is already playing — eliminating the A/V PTS gap
+      // that occurs when ffmpeg opens before Chrome has produced any audio.
       await page.goto(u)
+      await page.bringToFront()  // ensure x11grab captures this tab, not the previous one
 
       //  get some additional info about the page
       const uiSize = await page.evaluate(`(function() {
@@ -482,6 +454,8 @@ async function main() {
     } catch (e) {
       console.log('failed to goto page and setup window', u, e)
     }
+
+    if (requestAborted) return
 
     // For NBC, look for video element and wait for it to be ready
     if (u.includes('www.nbc.com')) {
@@ -557,8 +531,11 @@ async function main() {
     } else if (u.includes('watch.spectrum.net')) {
       console.log('URL contains watch.spectrum.net')
       try {
-        // Trigger fullscreen mode using the Fullscreen API
-        await delay(1030)
+        // Spectrum takes ~2.6s from page load to start playing audio. Wait long
+        // enough for audio to be flowing before ffmpeg opens PulseAudio, so that
+        // x11grab and PulseAudio start at the same wall-clock time and no A/V
+        // sync gap is introduced. 3500ms gives ~900ms of margin.
+        await delay(3500)
         await page.evaluate(() => {
           const element = document.documentElement
           if (element.requestFullscreen) {
@@ -595,29 +572,6 @@ async function main() {
       } catch (e) {
         // Handle any errors specific to photos.google.com...
         console.log('Error for photos.google.com:', e)
-      }
-    }
-
-    // Handle Spectrum
-    else if (u.includes('watch.spectrum.net')) {
-      console.log('URL contains watch.spectrum.net')
-      try {
-        // Wait for the page to settle before requesting fullscreen
-        await delay(1030)
-
-        // Use Fullscreen API to enter fullscreen mode
-        await page.evaluate(() => {
-          const el = document.documentElement
-          el.requestFullscreen?.() ||
-            el.mozRequestFullScreen?.() ||
-            el.webkitRequestFullscreen?.() ||
-            el.msRequestFullscreen?.()
-        })
-
-        console.log('Set Spectrum to Full Screen')
-      } catch (e) {
-        // Handle any errors specific to watch.spectrum.net
-        console.log('Error for watch.spectrum.net:', e)
       }
     }
 
@@ -679,6 +633,72 @@ async function main() {
         console.log('Error for stream.directv.com:', e)
       }
     }
+
+    if (requestAborted) return
+
+    // Spawn ffmpeg to capture the Xvfb display + PulseAudio virtual sink and
+    // encode directly with NVENC. Spawning here (after Chrome has navigated and
+    // the site-specific handler has run) ensures x11grab and PulseAudio both open
+    // when Chrome is already playing, so their PTS values start at the same wall-
+    // clock time and no A/V sync gap is introduced at stream startup.
+    // -probesize 32 -analyzeduration 0: by default ffmpeg spends ~1.3s probing
+    // x11grab before opening the PulseAudio input. During that probe window the
+    // two inputs' wall-clock start times diverge by that amount, which becomes a
+    // fixed PTS offset between the video and audio tracks (audio PTS ~1.3s later
+    // than video PTS) that the player renders as audio-leads-video sync drift.
+    // With format and framerate already specified explicitly there is nothing for
+    // the prober to discover; setting probesize=32 and analyzeduration=0 makes
+    // ffmpeg skip probing entirely and open both inputs near-simultaneously.
+    // -probesize 32 -analyzeduration 0 must be applied to BOTH inputs: the pulse
+    // demuxer's default find_stream_info also takes ~1.3s (waiting for/analyzing
+    // audio data), leaving a residual gap after the x11grab probe was eliminated.
+    const ffmpegArgs = [
+      '-f', 'x11grab',
+      '-thread_queue_size', '512',
+      '-video_size', `${argv.width}x${argv.height}`,
+      '-framerate', String(argv.frameRate),
+      '-probesize', '32',
+      '-analyzeduration', '0',
+      '-i', process.env.DISPLAY || ':99',
+      '-f', 'pulse',
+      '-thread_queue_size', '512',
+      '-probesize', '32',
+      '-analyzeduration', '0',
+      '-i', 'virt_out.monitor',
+      '-c:v', 'h264_nvenc',
+      '-rc', 'cbr',
+      '-b:v', String(argv.videoBitrate),
+      '-maxrate', String(argv.videoBitrate),
+      '-bufsize', String(Math.round(argv.videoBitrate / 2)),
+      '-preset', 'p4',
+      '-tune', 'll',
+      '-rc-lookahead', '0',
+      '-bf', '0',
+      '-g', '60',
+      '-c:a', 'aac', '-b:a', String(argv.audioBitrate),
+      '-f', 'matroska', 'pipe:1',
+    ]
+
+    console.log('streaming', u)
+    ffmpegProc = child_process.spawn('ffmpeg', ffmpegArgs, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    if (activeStream && activeStream.page === page) activeStream.ffmpegProc = ffmpegProc
+
+    ffmpegProc.on('error', err => {
+      console.log('ffmpeg process error:', err)
+    })
+
+    ffmpegProc.stderr.on('data', data => {
+      process.stderr.write(data)
+    })
+
+    res.setHeader('Content-Type', 'video/x-matroska')
+    ffmpegProc.stdout.pipe(res)
+
+    res.on('close', () => cleanup('res close'))
+    res.on('error', err => { console.log('response error:', err); cleanup('res error') })
+    res.on('finish', () => cleanup('res finish'))
   }
 
   const server = app.listen(argv.port, () => {

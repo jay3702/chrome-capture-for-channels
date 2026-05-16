@@ -46,11 +46,16 @@ sleep 0.5
 # inits after the process exits are faster (~0.2s, warm driver). The variable
 # warmup caused A/V sync drift when streams were restarted: the fixed atrim
 # that worked for a 2s cold start overcorrected for a 0.2s warm start, making
-# video lead audio by ~1.8s. Keeping a permanent 1fps keepalive ensures every
-# stream sees a consistently warm NVENC with <0.1s startup, eliminating the gap.
+# video lead audio by ~1.8s. Keeping a permanent keepalive ensures every stream
+# sees a consistently warm NVENC with <0.1s startup, eliminating the gap.
+# sleep 10: cold GPU (fresh boot) needs up to 5-6s for cuInit; 2s was not enough
+# and caused the first post-reboot stream to have ~2s audio-leads-video sync drift.
+# framerate 30, preset p4: must match the main stream's encoding parameters so the
+# keepalive warms exactly the NVENC configuration that streams will use. Using 1fps
+# or p1 left the p4/30fps session cold, causing a ~2s NVENC init gap at stream start.
 ffmpeg -loglevel quiet \
-  -f x11grab -framerate 1 -video_size "${VIDEO_WIDTH:-1920}x${VIDEO_HEIGHT:-1080}" -i :99 \
-  -c:v h264_nvenc -preset p1 -b:v 50k -f null - &
-sleep 2
+  -f x11grab -framerate 30 -video_size "${VIDEO_WIDTH:-1920}x${VIDEO_HEIGHT:-1080}" -i :99 \
+  -c:v h264_nvenc -preset p4 -b:v 50k -f null - &
+sleep 10
 
 bun main.js -v $VIDEO_BITRATE -a $AUDIO_BITRATE -f $FRAMERATE -p $CC4C_PORT -w $VIDEO_WIDTH -h $VIDEO_HEIGHT
