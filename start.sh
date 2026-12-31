@@ -17,6 +17,10 @@
 
 [[ -c /dev/dri/renderD128 ]] && chgrp render /dev/dri/renderD128
 [[ -f /tmp/.X99-lock ]] && rm /tmp/.X99-lock
+# The Chrome profile is on a volume that outlives the container. If the last
+# container was removed while Chrome was running, its lock is still there and
+# Chrome refuses to start. No Chrome is running yet, so any lock is stale.
+rm -f /home/chrome/chromedata/Singleton{Lock,Cookie,Socket}
 
 trap 'echo "Cleaning up..."; pkill -f "Xvfb :99"; pkill -f "x11vnc"; exit' SIGINT SIGTERM EXIT
 
