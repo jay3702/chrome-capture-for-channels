@@ -665,10 +665,31 @@ async function main() {
 
     if (requestAborted) return
 
+    // A newer tune closes this request's page. Stop here instead of trying to
+    // capture a closed tab, and answer the client so it doesn't wait forever.
+    if (page.isClosed()) {
+      cleanup('replaced by newer stream')
+      if (!res.headersSent) res.status(503).send('replaced by newer stream')
+      return
+    }
+
     // Start Chrome tab capture. Audio and video are captured from the same point
     // in Chrome's compositor pipeline, so they share a single timeline and are
     // inherently synchronized — no independent x11grab/PulseAudio race condition.
-    tabStream = await getStream(page, encodingParams)
+    try {
+      tabStream = await getStream(page, encodingParams)
+    } catch (e) {
+      console.log('failed to start tab capture', u, e)
+      cleanup('capture failed')
+      if (!res.headersSent) res.status(500).send(`failed to start tab capture: ${e}`)
+      return
+    }
+    // The client may have left while capture was starting; cleanup has already
+    // run, so don't spawn an ffmpeg that nothing would ever kill.
+    if (requestAborted) {
+      tabStream.destroy()
+      return
+    }
 
     // FFmpeg remuxes Chrome's WebM into matroska without re-encoding video
     // (Chrome's MediaRecorder already encoded H264 at the target bitrate).

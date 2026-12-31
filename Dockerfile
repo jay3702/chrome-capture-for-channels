@@ -40,12 +40,13 @@ ENV DOCKER=true
 
 # Create app directory and copy files
 WORKDIR /home/chrome
-COPY main.js package.json bun.lock start.sh ./
+COPY main.js package.json bun.lock start.sh patch-puppeteer-stream.js ./
 
 # Install Node dependencies
 ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
 RUN npm install -g bun
 RUN bun install
+RUN bun patch-puppeteer-stream.js
 
 # Expose app and VNC ports
 EXPOSE 5589 5900
