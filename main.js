@@ -126,8 +126,45 @@ function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
+// Spectrum counts open streams with per-stream "aegis" tokens. Its player sends
+// a DELETE for the token on beforeunload, but page.close() skips that event, so
+// each tune kept counting against the account limit until it expired. Fire the
+// event while the tab is still alive and wait for the DELETE to be answered.
+async function releaseSpectrumStream(page) {
+  const isRelease = request => request.method() === 'DELETE' && /[?&]aegis=/.test(request.url())
+  const answered = page.waitForResponse(res => isRelease(res.request()), {timeout: 2500}).catch(() => null)
+  const sent = page.waitForRequest(isRelease, {timeout: 700}).catch(() => null)
+  await page.evaluate(() => {
+    document.querySelectorAll('video').forEach(v => v.pause())
+    window.dispatchEvent(new Event('beforeunload'))
+  })
+  if (!(await sent)) return 'no stream token to release'
+  const response = await answered
+  return response ? `released, HTTP ${response.status()}` : 'release sent, no answer'
+}
+
+// Close a tab, letting Spectrum release its stream first. Safe to call more than
+// once for the same page; every caller waits for the same close.
+const closingPages = new Map()
+function closePage(page, url) {
+  if (!closingPages.has(page)) {
+    const closing = (async () => {
+      if (url && url.includes('watch.spectrum.net') && !page.isClosed()) {
+        const result = await Promise.race([
+          releaseSpectrumStream(page).catch(e => `release failed: ${e.message}`),
+          delay(3000).then(() => 'release timed out'),
+        ])
+        console.log('spectrum stream:', result, url)
+      }
+      await page.close().catch(() => {})
+    })().finally(() => closingPages.delete(page))
+    closingPages.set(page, closing)
+  }
+  return closingPages.get(page)
+}
+
 var currentBrowser, dataDir
-var activeStream = null  // { page, ffmpegProc, url } — the one currently-active stream
+var activeStream = null  // { page, ffmpegProc, url, replaced } — the one currently-active stream
 const getCurrentBrowser = async () => {
   if (!currentBrowser || !currentBrowser.isConnected()) {
     currentBrowser = await launch(
@@ -405,9 +442,12 @@ async function main() {
       const prev = activeStream
       activeStream = null
       if (prev.ffmpegProc) prev.ffmpegProc.kill('SIGKILL')
-      await prev.page.close().catch(() => {})
+      prev.replaced = true
+      await closePage(prev.page, prev.url)
       console.log('closed previous stream for', prev.url)
     }
+    // Let tabs that are still closing release their stream before this one starts.
+    await Promise.all(closingPages.values())
 
     var browser, page
     try {
@@ -424,7 +464,8 @@ async function main() {
     let ffmpegProc = null
     let tabStream = null
     let requestAborted = false
-    activeStream = { page, ffmpegProc: null, url: u }
+    const thisStream = { page, ffmpegProc: null, url: u, replaced: false }
+    activeStream = thisStream
     function cleanup(reason) {
       if (requestAborted) return
       requestAborted = true
@@ -432,7 +473,7 @@ async function main() {
       if (activeStream && activeStream.page === page) activeStream = null
       if (tabStream) tabStream.destroy()
       if (ffmpegProc) ffmpegProc.kill('SIGKILL')
-      page.close().catch(() => {})
+      closePage(page, u)
       console.log('finished', u)
     }
     req.on('close', () => cleanup('req close'))
@@ -691,7 +732,7 @@ async function main() {
 
     // A newer tune closes this request's page. Stop here instead of trying to
     // capture a closed tab, and answer the client so it doesn't wait forever.
-    if (page.isClosed()) {
+    if (thisStream.replaced || page.isClosed()) {
       cleanup('replaced by newer stream')
       if (!res.headersSent) res.status(503).send('replaced by newer stream')
       return
