@@ -116,6 +116,12 @@ const viewport = {
   height: argv.height,
 }
 
+class SpectrumMaxStreamsError extends Error {
+  constructor() {
+    super('Spectrum refused playback: maximum number of video streams reached (WVS-1005)')
+  }
+}
+
 function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
@@ -563,20 +569,38 @@ async function main() {
         // requestFullscreen() is not needed and causes problems (Chrome's
         // fullscreen overlay and exit control appear inside the captured area).
         // Just wait for the video to be playing and stable before capture starts.
-        await page.waitForFunction(`
-          !!Array.from(document.querySelectorAll('video'))
-            .find(v => !v.paused && v.readyState >= 3)
-        `, {timeout: 15000})
+        // Both waits also end early if Spectrum refuses playback because the
+        // account has too many streams open (WVS-1005). innerText only includes
+        // rendered text, so a hidden dialog template doesn't count.
+        const maxStreams = `/Maximum Video Streams|WVS-1005/i.test(document.body?.innerText ?? '')`
+        const waitForVideo = async (condition, options) => {
+          const result = await page.waitForFunction(
+            `${maxStreams} ? 'max-streams' : (${condition}) ? 'ok' : false`,
+            options
+          )
+          if ((await result.jsonValue()) === 'max-streams') throw new SpectrumMaxStreamsError()
+        }
+        await waitForVideo(
+          `Array.from(document.querySelectorAll('video')).some(v => !v.paused && v.readyState >= 3)`,
+          {timeout: 15000, polling: 200}
+        )
         // Wait for 1.5s of advancing playback to confirm the player has settled
         // into stable playback before handing off to FFmpeg.
         const tRef = await page.evaluate(
           `Array.from(document.querySelectorAll('video')).find(v => !v.paused)?.currentTime ?? 0`
         )
-        await page.waitForFunction(
+        await waitForVideo(
           `(Array.from(document.querySelectorAll('video')).find(v => !v.paused)?.currentTime ?? 0) > ${tRef + 1.5}`,
           {timeout: 8000, polling: 200}
         )
       } catch (e) {
+        if (e instanceof SpectrumMaxStreamsError) {
+          // Fail now rather than recording the error dialog as if it were the show.
+          console.log('SPECTRUM MAX STREAMS:', e.message, u)
+          cleanup('spectrum max streams')
+          if (!res.headersSent) res.status(503).send(e.message)
+          return
+        }
         console.log('Error for watch.spectrum.net:', e)
         await delay(3000)
       }
