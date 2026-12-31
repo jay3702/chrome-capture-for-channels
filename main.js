@@ -66,6 +66,12 @@ const argv = require('yargs')
     type: 'number',
     default: 1080,
   })
+  .option('maxStreams', {
+    alias: 's',
+    description: 'Most streams to run at once; more are refused with a 503 (env MAX_STREAMS)',
+    type: 'number',
+    default: Number(process.env.MAX_STREAMS) || 2,
+  })
   .option('minimizeWindow', {
     alias: 'm',
     description: 'Minimize window on start',
@@ -91,6 +97,8 @@ console.log(`Audio Bitrate: ${argv.audioBitrate} bps (${argv.audioBitrate / 1000
 console.log(`Minimum Frame Rate: ${argv.frameRate} fps`)
 console.log(`Port: ${argv.port}`)
 console.log(`Resolution: ${argv.width}x${argv.height}`)
+const maxStreams = Math.max(1, Math.floor(argv.maxStreams) || 1)
+console.log(`Max Streams: ${maxStreams}`)
 
 const encodingParams = {
   audio: true,
@@ -164,8 +172,32 @@ function closePage(page, url) {
 }
 
 var currentBrowser, dataDir
-var activeStream = null  // { page, ffmpegProc, url, replaced } — the one currently-active stream
-let latestTune = 0  // number of the newest /stream request
+
+// One entry per running stream, from before its tab opens until it has closed.
+const openStreams = new Set()
+
+// Take a stream slot, or return null if none frees up. When changing channels
+// the old stream may still be closing, so wait a little before giving up.
+async function takeSlot(url, clientGone) {
+  const deadline = Date.now() + 4000
+  while (openStreams.size >= maxStreams) {
+    if (clientGone() || Date.now() > deadline) return null
+    await delay(100)
+  }
+  const slot = {url}
+  openStreams.add(slot)
+  return slot
+}
+
+// Chrome captures whichever tab is in front, and a new tab opens in front. Run
+// both one at a time, or two tunes at once could capture each other's tab.
+let tabQueue = Promise.resolve()
+function withFrontTab(fn) {
+  const run = tabQueue.then(fn)
+  tabQueue = run.catch(() => {})
+  return run
+}
+
 let launching = null
 // Chrome is launched at startup, and again on demand if it has gone away.
 // Callers that arrive during a launch share it, so a tune in the first few
@@ -185,8 +217,10 @@ const launchBrowser = async () => {
         if (process.env.DOCKER) {
           opts.args = opts.args.concat([
             '--use-gl=angle',
-            '--use-angle=gl-egl',
-            '--enable-features=VaapiVideoDecoder,VaapiVideoEncoder',
+            // Vulkan picks the NVIDIA card. With gl-egl Chrome used the Intel
+            // graphics on a machine that has both, too slow for two streams.
+            '--use-angle=vulkan',
+            '--enable-features=VaapiVideoDecoder,VaapiVideoEncoder,Vulkan',
             '--ignore-gpu-blocklist',
             '--enable-zero-copy',
             '--enable-drdc',
@@ -430,7 +464,11 @@ async function main() {
   async function handleStreamRequest(req, res, u) {
     async function setupPage(browser) {
       // Create a new page
-      var newPage = await browser.newPage()
+      var newPage = await withFrontTab(() => browser.newPage())
+
+      // Keep the tab playing as if it were in front while another stream's tab is
+      const focus = await newPage.createCDPSession()
+      await focus.send('Emulation.setFocusEmulationEnabled', {enabled: true})
 
       // Stabilize it
       await newPage.setBypassCSP(true) // Sometimes needed for puppeteer-stream
@@ -456,26 +494,22 @@ async function main() {
       return newPage
     }
 
-    // Until the page exists and cleanup() is wired up below, note if the client
-    // leaves or a newer tune arrives, e.g. while Chrome is still launching.
-    const tune = ++latestTune
+    // cleanup() is wired up once the page exists; until then just note if the
+    // client leaves, e.g. while Chrome is still launching.
     let clientGone = false
     req.on('close', () => { clientGone = true })
 
-    // Tear down any previous active stream before starting a new one.
-    // CC4C only supports one active stream at a time — proactively closing
-    // the old Chrome page stops its audio from bleeding into PulseAudio
-    // and ensures x11grab captures the correct tab from the start.
-    if (activeStream) {
-      const prev = activeStream
-      activeStream = null
-      if (prev.ffmpegProc) prev.ffmpegProc.kill('SIGKILL')
-      prev.replaced = true
-      await closePage(prev.page, prev.url)
-      console.log('closed previous stream for', prev.url)
+    const slot = await takeSlot(u, () => clientGone)
+    if (!slot) {
+      if (clientGone) return
+      const running = [...openStreams].map(stream => stream.url).join(', ')
+      console.log(`MAX STREAMS: refused, already running ${openStreams.size} of ${maxStreams} (${running})`, u)
+      res.status(503).send(`already running ${maxStreams} stream(s), the most allowed by MAX_STREAMS`)
+      return
     }
-    // Let tabs that are still closing release their stream before this one starts.
-    await Promise.all(closingPages.values())
+    // Let Spectrum tabs that are still closing release their stream first, so
+    // they don't count against the account limit.
+    if (u && u.includes('watch.spectrum.net')) await Promise.all(closingPages.values())
 
     var browser, page
     try {
@@ -483,14 +517,14 @@ async function main() {
       page = await setupPage(browser)
     } catch (e) {
       console.log('failed to start browser page', u, e)
+      openStreams.delete(slot)
       res.status(500).send(`failed to start browser page: ${e}`)
       return
     }
-    if (clientGone || tune !== latestTune) {
-      const reason = clientGone ? 'client left before the page opened' : 'replaced by newer stream'
-      console.log('stream cleanup:', reason, u)
+    if (clientGone) {
+      console.log('stream cleanup: client left before the page opened', u)
       await page.close().catch(() => {})
-      if (!clientGone) res.status(503).send(reason)
+      openStreams.delete(slot)
       return
     }
 
@@ -499,16 +533,13 @@ async function main() {
     let ffmpegProc = null
     let tabStream = null
     let requestAborted = false
-    const thisStream = { page, ffmpegProc: null, url: u, replaced: false }
-    activeStream = thisStream
     function cleanup(reason) {
       if (requestAborted) return
       requestAborted = true
       console.log('stream cleanup:', reason, u)
-      if (activeStream && activeStream.page === page) activeStream = null
       if (tabStream) tabStream.destroy()
       if (ffmpegProc) ffmpegProc.kill('SIGKILL')
-      closePage(page, u)
+      Promise.race([closePage(page, u), delay(6000)]).finally(() => openStreams.delete(slot))
       console.log('finished', u)
     }
     req.on('close', () => cleanup('req close'))
@@ -534,7 +565,6 @@ async function main() {
       // Navigate Chrome to the URL first so the player is already running
       // before tab capture and FFmpeg start.
       await page.goto(u)
-      await page.bringToFront()  // ensure x11grab captures this tab, not the previous one
 
       //  get some additional info about the page
       const uiSize = await page.evaluate(`(function() {
@@ -648,10 +678,10 @@ async function main() {
         // Both waits also end early if Spectrum refuses playback because the
         // account has too many streams open (WVS-1005). innerText only includes
         // rendered text, so a hidden dialog template doesn't count.
-        const maxStreams = `/Maximum Video Streams|WVS-1005/i.test(document.body?.innerText ?? '')`
+        const refused = `/Maximum Video Streams|WVS-1005/i.test(document.body?.innerText ?? '')`
         const waitForVideo = async (condition, options) => {
           const result = await page.waitForFunction(
-            `${maxStreams} ? 'max-streams' : (${condition}) ? 'ok' : false`,
+            `${refused} ? 'max-streams' : (${condition}) ? 'ok' : false`,
             options
           )
           if ((await result.jsonValue()) === 'max-streams') throw new SpectrumMaxStreamsError()
@@ -765,11 +795,9 @@ async function main() {
 
     if (requestAborted) return
 
-    // A newer tune closes this request's page. Stop here instead of trying to
-    // capture a closed tab, and answer the client so it doesn't wait forever.
-    if (thisStream.replaced || page.isClosed()) {
-      cleanup('replaced by newer stream')
-      if (!res.headersSent) res.status(503).send('replaced by newer stream')
+    if (page.isClosed()) {
+      cleanup('tab closed before capture')
+      if (!res.headersSent) res.status(500).send('tab closed before capture')
       return
     }
 
@@ -777,7 +805,7 @@ async function main() {
     // in Chrome's compositor pipeline, so they share a single timeline and are
     // inherently synchronized — no independent x11grab/PulseAudio race condition.
     try {
-      tabStream = await getStream(page, encodingParams)
+      tabStream = await withFrontTab(() => getStream(page, encodingParams))
     } catch (e) {
       console.log('failed to start tab capture', u, e)
       cleanup('capture failed')
@@ -805,7 +833,6 @@ async function main() {
     ffmpegProc = child_process.spawn('ffmpeg', ffmpegArgs, {
       stdio: ['pipe', 'pipe', 'pipe'],
     })
-    if (activeStream && activeStream.page === page) activeStream.ffmpegProc = ffmpegProc
 
     tabStream.pipe(ffmpegProc.stdin)
     ffmpegProc.stdin.on('error', () => {})  // suppress EPIPE when ffmpeg exits

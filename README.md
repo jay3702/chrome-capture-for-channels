@@ -15,7 +15,8 @@ This fork of [fancybits/chrome-capture-for-channels](https://github.com/fancybit
 **Reliability**
 
 - One failed capture no longer blocks every later tune until a restart.
-- A new tune cleanly replaces the previous one, and abandoned tunes are cleaned up.
+- Runs up to `MAX_STREAMS` streams at once (default 2). Another tune is refused with a 503, so it can't cut off a recording.
+- Abandoned tunes are cleaned up.
 - Chrome launches when the container starts, so the first tune is faster.
 - Fixes a startup race that could crash cc4c while the capture extension was loading.
 - Clears stale Chrome profile locks, so recreating the container doesn't stop Chrome from starting.
@@ -32,7 +33,8 @@ This fork of [fancybits/chrome-capture-for-channels](https://github.com/fancybit
 
 **Limitations**
 
-- One stream at a time: a new tune ends the current one.
+- Each extra stream needs more CPU and GPU. Raise `MAX_STREAMS` only if yours can keep up.
+- Spectrum has its own limit on streams per account, separate from `MAX_STREAMS`.
 - The Docker image is set up for NVIDIA, not Intel graphics.
 - Only Spectrum has been tested with the recent changes.
 

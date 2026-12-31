@@ -27,6 +27,8 @@ services:
       - VIDEO_BITRATE=9500000
       - AUDIO_BITRATE=256000
       - FRAMERATE=30
+      # Streams allowed at once, all sources together. More are refused (503).
+      - MAX_STREAMS=2
       - CC4C_PORT=5589
       - VIDEO_WIDTH=1920
       - VIDEO_HEIGHT=1080
