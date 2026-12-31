@@ -2,7 +2,52 @@
 
 Capture video and audio from a Chrome tab using the [`chrome.tabCapture`](https://developer.chrome.com/docs/extensions/reference/tabCapture/) API. Built on [Puppeteer](https://pptr.dev/) and [puppeteer-stream](https://github.com/SamuelScheit/puppeteer-stream)
 
-### setup
+### about this fork
+
+This fork of [fancybits/chrome-capture-for-channels](https://github.com/fancybits/chrome-capture-for-channels) is tuned for **Spectrum TV on an NVIDIA GPU**, with a focus on reliable tuning from Channels DVR.
+
+**Spectrum**
+
+- Releases each stream when you leave a channel. Closing the tab used to skip this, so channel surfing quickly hit Spectrum's "Maximum Video Streams" error (WVS-1005).
+- Detects that error and fails the tune with a 503, instead of recording the error message.
+- Waits for the video to be playing before capture starts, and keeps Chrome's fullscreen banner out of the picture.
+
+**Reliability**
+
+- One failed capture no longer blocks every later tune until a restart.
+- A new tune cleanly replaces the previous one, and abandoned tunes are cleaned up.
+- Chrome launches when the container starts, so the first tune is faster.
+- Fixes a startup race that could crash cc4c while the capture extension was loading.
+- Clears stale Chrome profile locks, so recreating the container doesn't stop Chrome from starting.
+
+**Video and audio**
+
+- Outputs Matroska with AAC audio. Video is passed through without re-encoding.
+- Runs Chrome in kiosk mode, so tabs and the address bar never appear.
+
+**Docker**
+
+- Uses the NVIDIA video driver instead of Intel's.
+- Adds a `docker-compose.yml` that keeps the whole Chrome profile, including logins, in one volume.
+
+**Limitations**
+
+- One stream at a time: a new tune ends the current one.
+- The Docker image is set up for NVIDIA, not Intel graphics.
+- Only Spectrum has been tested with the recent changes.
+
+To run this fork, you need Docker with the NVIDIA Container Toolkit:
+
+```
+git clone https://github.com/jay3702/chrome-capture-for-channels
+cd chrome-capture-for-channels
+docker build -t cc4c:local .
+docker compose up -d
+```
+
+Then connect a VNC client to port 5901 and sign in to Spectrum. VNC has no password, so don't expose that port outside your network.
+
+### setup (original version)
 
 download the latest [release](https://github.com/fancybits/chrome-capture-for-channels/releases) for macOS or Windows
 
@@ -33,7 +78,7 @@ docker run -d \
 
 ### usage
 
-a http server is listening on port 5589 and responds to these routes. the response is a webm stream with h264 video and opus audio.
+a http server is listening on port 5589 and responds to these routes. the response is a matroska stream with h264 video and aac audio.
 
 - `/stream/<name>` for stream names registered in the code
 - `/stream?url=<url>` for other arbitrary URLs
