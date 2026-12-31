@@ -165,81 +165,103 @@ function closePage(page, url) {
 
 var currentBrowser, dataDir
 var activeStream = null  // { page, ffmpegProc, url, replaced } — the one currently-active stream
-const getCurrentBrowser = async () => {
-  if (!currentBrowser || !currentBrowser.isConnected()) {
-    currentBrowser = await launch(
-      {
-        launch: opts => {
-          if (process.env.DOCKER) {
-            opts.args = opts.args.concat([
-              '--use-gl=angle',
-              '--use-angle=gl-egl',
-              '--enable-features=VaapiVideoDecoder,VaapiVideoEncoder',
-              '--ignore-gpu-blocklist',
-              '--enable-zero-copy',
-              '--enable-drdc',
-              '--disable-software-rasterizer',
-              '--no-sandbox',
-            ])
-          }
-          console.log('Launching Browser, Opts', opts)
-          return puppeteerLaunch(opts)
-        },
+let latestTune = 0  // number of the newest /stream request
+let launching = null
+// Chrome is launched at startup, and again on demand if it has gone away.
+// Callers that arrive during a launch share it, so a tune in the first few
+// seconds can't start a second Chrome on the same profile.
+const getCurrentBrowser = () => {
+  if (currentBrowser?.isConnected()) return Promise.resolve(currentBrowser)
+  launching ??= launchBrowser().finally(() => {
+    launching = null
+  })
+  return launching
+}
+
+const launchBrowser = async () => {
+  currentBrowser = await launch(
+    {
+      launch: async opts => {
+        if (process.env.DOCKER) {
+          opts.args = opts.args.concat([
+            '--use-gl=angle',
+            '--use-angle=gl-egl',
+            '--enable-features=VaapiVideoDecoder,VaapiVideoEncoder',
+            '--ignore-gpu-blocklist',
+            '--enable-zero-copy',
+            '--enable-drdc',
+            '--disable-software-rasterizer',
+            '--no-sandbox',
+          ])
+        }
+        console.log('Launching Browser, Opts', opts)
+        // puppeteer-core 24.18 doesn't wait for enableExtensions to finish
+        // loading, so puppeteer-stream could open its extension page too early
+        // (ERR_BLOCKED_BY_CLIENT) and crash cc4c. Load the extensions here and wait.
+        const extensions = opts.enableExtensions
+        const browser = await puppeteerLaunch({...opts, enableExtensions: true})
+        try {
+          await Promise.all(extensions.map(extension => browser.installExtension(extension)))
+        } catch (e) {
+          await browser.close().catch(() => {})
+          throw e
+        }
+        return browser
       },
-      {
-        executablePath: getExecutablePath(),
-        pipe: true, // more robust to keep browser connection from disconnecting
-        headless: false,
-        defaultViewport: null, // no viewport emulation
-        userDataDir: path.join(dataDir, 'chromedata'),
-        args: [
-          '--no-first-run', // Skip first run wizards
-          '--hide-crash-restore-bubble',
-          '--allow-running-insecure-content', // Sling has both https and http
-          '--autoplay-policy=no-user-gesture-required',
-          '--disable-blink-features=AutomationControlled', // mitigates bot detection
-          '--hide-scrollbars', // Hide scrollbars on captured pages
-          '--kiosk', // Remove all browser UI (tabs, address bar, menu) so content fills the full Xvfb display
-          '--window-size=' + viewport.width + ',' + viewport.height, // Set viewport resolution
-          '--disable-notifications', // Mimic real user behavior
-          '--disable-background-networking',
-          '--disable-background-timer-throttling',
-          '--disable-background-media-suspend',
-          '--disable-backgrounding-occluded-windows',
-        ],
-        ignoreDefaultArgs: [
-          '--enable-automation',
-          '--disable-extensions',
-          '--disable-default-apps',
-          '--disable-component-update',
-          '--disable-component-extensions-with-background-pages',
-          '--enable-blink-features=IdleDetection',
-          '--mute-audio',
-        ],
-      }
-    )
+    },
+    {
+      executablePath: getExecutablePath(),
+      pipe: true, // more robust to keep browser connection from disconnecting
+      headless: false,
+      defaultViewport: null, // no viewport emulation
+      userDataDir: path.join(dataDir, 'chromedata'),
+      args: [
+        '--no-first-run', // Skip first run wizards
+        '--hide-crash-restore-bubble',
+        '--allow-running-insecure-content', // Sling has both https and http
+        '--autoplay-policy=no-user-gesture-required',
+        '--disable-blink-features=AutomationControlled', // mitigates bot detection
+        '--hide-scrollbars', // Hide scrollbars on captured pages
+        '--kiosk', // Remove all browser UI (tabs, address bar, menu) so content fills the full Xvfb display
+        '--window-size=' + viewport.width + ',' + viewport.height, // Set viewport resolution
+        '--disable-notifications', // Mimic real user behavior
+        '--disable-background-networking',
+        '--disable-background-timer-throttling',
+        '--disable-background-media-suspend',
+        '--disable-backgrounding-occluded-windows',
+      ],
+      ignoreDefaultArgs: [
+        '--enable-automation',
+        '--disable-extensions',
+        '--disable-default-apps',
+        '--disable-component-update',
+        '--disable-component-extensions-with-background-pages',
+        '--enable-blink-features=IdleDetection',
+        '--mute-audio',
+      ],
+    }
+  )
 
-    currentBrowser.on('close', () => {
-      currentBrowser = null
-      console.log('Browser closed')
-    })
+  currentBrowser.on('close', () => {
+    currentBrowser = null
+    console.log('Browser closed')
+  })
 
-    currentBrowser.on('targetcreated', target => {
-      console.log('New target page created:', target.url())
-    })
+  currentBrowser.on('targetcreated', target => {
+    console.log('New target page created:', target.url())
+  })
 
-    currentBrowser.on('targetchanged', target => {
-      console.log('Target page changed:', target.url())
-    })
+  currentBrowser.on('targetchanged', target => {
+    console.log('Target page changed:', target.url())
+  })
 
-    currentBrowser.on('targetdestroyed', target => {
-      console.log('Browser page closed:', target.url())
-    })
+  currentBrowser.on('targetdestroyed', target => {
+    console.log('Browser page closed:', target.url())
+  })
 
-    currentBrowser.on('disconnected', () => {
-      console.log('Browser disconnected')
-    })
-  }
+  currentBrowser.on('disconnected', () => {
+    console.log('Browser disconnected')
+  })
 
   return currentBrowser
 }
@@ -434,6 +456,12 @@ async function main() {
       return newPage
     }
 
+    // Until the page exists and cleanup() is wired up below, note if the client
+    // leaves or a newer tune arrives, e.g. while Chrome is still launching.
+    const tune = ++latestTune
+    let clientGone = false
+    req.on('close', () => { clientGone = true })
+
     // Tear down any previous active stream before starting a new one.
     // CC4C only supports one active stream at a time — proactively closing
     // the old Chrome page stops its audio from bleeding into PulseAudio
@@ -456,6 +484,13 @@ async function main() {
     } catch (e) {
       console.log('failed to start browser page', u, e)
       res.status(500).send(`failed to start browser page: ${e}`)
+      return
+    }
+    if (clientGone || tune !== latestTune) {
+      const reason = clientGone ? 'client left before the page opened' : 'replaced by newer stream'
+      console.log('stream cleanup:', reason, u)
+      await page.close().catch(() => {})
+      if (!clientGone) res.status(503).send(reason)
       return
     }
 
@@ -793,6 +828,13 @@ async function main() {
 
   const server = app.listen(argv.port, () => {
     console.log('Chrome Capture server listening on port', argv.port)
+    // Launch Chrome now: a cold launch takes ~8s, which would otherwise be added
+    // to the first tune and push it past the ~12s Channels waits.
+    const started = Date.now()
+    getCurrentBrowser().then(
+      () => console.log(`Chrome ready after ${((Date.now() - started) / 1000).toFixed(1)}s`),
+      e => console.log('failed to launch Chrome at startup, the next tune will retry:', e)
+    )
   })
 }
 
