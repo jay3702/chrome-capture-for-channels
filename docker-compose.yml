@@ -1,0 +1,45 @@
+# Build the image first: docker build -t cc4c:local .
+# The fixed project name keeps the same Chrome profile volume
+# (cc4c_chromeprofile) whichever folder this is run from.
+name: cc4c
+
+services:
+  cc4c:
+    image: cc4c:local
+    container_name: cc4c
+    shm_size: 1g
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, video, compute, utility]
+    devices:
+      - /dev/dri:/dev/dri
+    ports:
+      - "5589:5589"
+      - "5901:5900"
+    dns:
+      - 8.8.8.8
+    environment:
+      - HOST_VNC_PORT=5901
+      - VIDEO_BITRATE=9500000
+      - AUDIO_BITRATE=256000
+      - FRAMERATE=30
+      - CC4C_PORT=5589
+      - VIDEO_WIDTH=1920
+      - VIDEO_HEIGHT=1080
+      - TZ=America/Los_Angeles
+      - PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - LIBVA_DRIVER_NAME=nvidia
+      - LIBVA_DRIVERS_PATH=/usr/lib/x86_64-linux-gnu/dri
+    volumes:
+      # The whole Chrome profile, so the Spectrum login survives rebuilds.
+      - chromeprofile:/home/chrome/chromedata
+    restart: unless-stopped
+
+volumes:
+  chromeprofile:
