@@ -93,11 +93,22 @@ console.log(`Port: ${argv.port}`)
 console.log(`Resolution: ${argv.width}x${argv.height}`)
 
 const encodingParams = {
+  audio: true,
+  video: true,
   videoBitsPerSecond: argv.videoBitrate,
   audioBitsPerSecond: argv.audioBitrate,
   minFrameRate: argv.frameRate,
   maxFrameRate: 60,
   mimeType: 'video/webm;codecs=H264',
+  videoConstraints: {
+    mandatory: {
+      minWidth: argv.width,
+      maxWidth: argv.width,
+      minHeight: argv.height,
+      maxHeight: argv.height,
+      minFrameRate: argv.frameRate,
+    },
+  },
 }
 
 const viewport = {
@@ -124,6 +135,7 @@ const getCurrentBrowser = async () => {
               '--ignore-gpu-blocklist',
               '--enable-zero-copy',
               '--enable-drdc',
+              '--disable-software-rasterizer',
               '--no-sandbox',
             ])
           }
@@ -357,7 +369,6 @@ async function main() {
 
       // Stabilize it
       await newPage.setBypassCSP(true) // Sometimes needed for puppeteer-stream
-      await delay(1000) // Wait for the page to be stable
 
       // Now try to enable stream capabilities
       if (newPage.getStream) {
@@ -405,6 +416,7 @@ async function main() {
     // Track client disconnect before ffmpeg starts. If the request closes while
     // Chrome is still loading, abort cleanly without spawning ffmpeg.
     let ffmpegProc = null
+    let tabStream = null
     let requestAborted = false
     activeStream = { page, ffmpegProc: null, url: u }
     function cleanup(reason) {
@@ -412,6 +424,7 @@ async function main() {
       requestAborted = true
       console.log('stream cleanup:', reason, u)
       if (activeStream && activeStream.page === page) activeStream = null
+      if (tabStream) tabStream.destroy()
       if (ffmpegProc) ffmpegProc.kill('SIGKILL')
       page.close().catch(() => {})
       console.log('finished', u)
@@ -419,10 +432,25 @@ async function main() {
     req.on('close', () => cleanup('req close'))
     req.socket?.on('close', () => cleanup('socket close'))
 
+    // For Spectrum: suppress browser-level fullscreen before the page loads.
+    // The Spectrum player auto-calls requestFullscreen(), which causes Chrome to
+    // render its exit-fullscreen overlay inside the tab capture area (visible as
+    // a banner at the top, cropping the bottom of the video by the same height).
+    // In kiosk mode the viewport is already 1920×1080, so fullscreen is a no-op
+    // for capture purposes — we just need the player to think it succeeded.
+    if (u && u.includes('watch.spectrum.net')) {
+      await page.evaluateOnNewDocument(() => {
+        const noop = () => Promise.resolve()
+        Element.prototype.requestFullscreen = noop
+        Element.prototype.webkitRequestFullscreen = noop
+        Element.prototype.mozRequestFullScreen = noop
+        Element.prototype.msRequestFullscreen = noop
+      })
+    }
+
     try {
-      // Navigate Chrome to the URL first, so both x11grab and PulseAudio start
-      // together once Chrome is already playing — eliminating the A/V PTS gap
-      // that occurs when ffmpeg opens before Chrome has produced any audio.
+      // Navigate Chrome to the URL first so the player is already running
+      // before tab capture and FFmpeg start.
       await page.goto(u)
       await page.bringToFront()  // ensure x11grab captures this tab, not the previous one
 
@@ -531,25 +559,26 @@ async function main() {
     } else if (u.includes('watch.spectrum.net')) {
       console.log('URL contains watch.spectrum.net')
       try {
-        // Spectrum takes ~2.6s from page load to start playing audio. Wait long
-        // enough for audio to be flowing before ffmpeg opens PulseAudio, so that
-        // x11grab and PulseAudio start at the same wall-clock time and no A/V
-        // sync gap is introduced. 3500ms gives ~900ms of margin.
-        await delay(3500)
-        await page.evaluate(() => {
-          const element = document.documentElement
-          if (element.requestFullscreen) {
-            element.requestFullscreen()
-          } else if (element.mozRequestFullScreen) {
-            element.mozRequestFullScreen()
-          } else if (element.webkitRequestFullscreen) {
-            element.webkitRequestFullscreen()
-          } else if (element.msRequestFullscreen) {
-            element.msRequestFullscreen()
-          }
-        })
+        // With tab capture the viewport is already 1920×1080 in kiosk mode —
+        // requestFullscreen() is not needed and causes problems (Chrome's
+        // fullscreen overlay and exit control appear inside the captured area).
+        // Just wait for the video to be playing and stable before capture starts.
+        await page.waitForFunction(`
+          !!Array.from(document.querySelectorAll('video'))
+            .find(v => !v.paused && v.readyState >= 3)
+        `, {timeout: 15000})
+        // Wait for 1.5s of advancing playback to confirm the player has settled
+        // into stable playback before handing off to FFmpeg.
+        const tRef = await page.evaluate(
+          `Array.from(document.querySelectorAll('video')).find(v => !v.paused)?.currentTime ?? 0`
+        )
+        await page.waitForFunction(
+          `(Array.from(document.querySelectorAll('video')).find(v => !v.paused)?.currentTime ?? 0) > ${tRef + 1.5}`,
+          {timeout: 8000, polling: 200}
+        )
       } catch (e) {
-        console.log('Error for watch.spectrum.com:', e)
+        console.log('Error for watch.spectrum.net:', e)
+        await delay(3000)
       }
     }
 
@@ -636,54 +665,29 @@ async function main() {
 
     if (requestAborted) return
 
-    // Spawn ffmpeg to capture the Xvfb display + PulseAudio virtual sink and
-    // encode directly with NVENC. Spawning here (after Chrome has navigated and
-    // the site-specific handler has run) ensures x11grab and PulseAudio both open
-    // when Chrome is already playing, so their PTS values start at the same wall-
-    // clock time and no A/V sync gap is introduced at stream startup.
-    // -probesize 32 -analyzeduration 0: by default ffmpeg spends ~1.3s probing
-    // x11grab before opening the PulseAudio input. During that probe window the
-    // two inputs' wall-clock start times diverge by that amount, which becomes a
-    // fixed PTS offset between the video and audio tracks (audio PTS ~1.3s later
-    // than video PTS) that the player renders as audio-leads-video sync drift.
-    // With format and framerate already specified explicitly there is nothing for
-    // the prober to discover; setting probesize=32 and analyzeduration=0 makes
-    // ffmpeg skip probing entirely and open both inputs near-simultaneously.
-    // -probesize 32 -analyzeduration 0 must be applied to BOTH inputs: the pulse
-    // demuxer's default find_stream_info also takes ~1.3s (waiting for/analyzing
-    // audio data), leaving a residual gap after the x11grab probe was eliminated.
+    // Start Chrome tab capture. Audio and video are captured from the same point
+    // in Chrome's compositor pipeline, so they share a single timeline and are
+    // inherently synchronized — no independent x11grab/PulseAudio race condition.
+    tabStream = await getStream(page, encodingParams)
+
+    // FFmpeg remuxes Chrome's WebM into matroska without re-encoding video
+    // (Chrome's MediaRecorder already encoded H264 at the target bitrate).
+    // Only audio is transcoded: Opus → AAC, which Channels DVR requires.
     const ffmpegArgs = [
-      '-f', 'x11grab',
-      '-thread_queue_size', '512',
-      '-video_size', `${argv.width}x${argv.height}`,
-      '-framerate', String(argv.frameRate),
-      '-probesize', '32',
-      '-analyzeduration', '0',
-      '-i', process.env.DISPLAY || ':99',
-      '-f', 'pulse',
-      '-thread_queue_size', '512',
-      '-probesize', '32',
-      '-analyzeduration', '0',
-      '-i', 'virt_out.monitor',
-      '-c:v', 'h264_nvenc',
-      '-rc', 'cbr',
-      '-b:v', String(argv.videoBitrate),
-      '-maxrate', String(argv.videoBitrate),
-      '-bufsize', String(Math.round(argv.videoBitrate / 2)),
-      '-preset', 'p4',
-      '-tune', 'll',
-      '-rc-lookahead', '0',
-      '-bf', '0',
-      '-g', '60',
+      '-i', 'pipe:0',
+      '-c:v', 'copy',
       '-c:a', 'aac', '-b:a', String(argv.audioBitrate),
       '-f', 'matroska', 'pipe:1',
     ]
 
     console.log('streaming', u)
     ffmpegProc = child_process.spawn('ffmpeg', ffmpegArgs, {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
     })
     if (activeStream && activeStream.page === page) activeStream.ffmpegProc = ffmpegProc
+
+    tabStream.pipe(ffmpegProc.stdin)
+    ffmpegProc.stdin.on('error', () => {})  // suppress EPIPE when ffmpeg exits
 
     ffmpegProc.on('error', err => {
       console.log('ffmpeg process error:', err)
